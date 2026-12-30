@@ -189,9 +189,24 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual((d["theme"], d["hooks"]["Stop"][0]), ("dark", mine))
         self.assertEqual({k: len(v) for k, v in d["hooks"].items()},
                          {e: 2 if e == "Stop" else 1 for e in cm.EVENTS})
+        hook = d["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertEqual(subprocess.run(hook, shell=True, input="x", text=True, env=self.env,
+                                        stderr=subprocess.DEVNULL).returncode, 0)
+        (self.dir / "claude_monitor.py").unlink()  # even a missing script must not block tools
+        self.assertEqual(subprocess.run(hook, shell=True, input="x", text=True, env=self.env,
+                                        stderr=subprocess.DEVNULL).returncode, 0)
         words = shlex.split(d["statusLine"]["command"])
         self.assertEqual((words[-2:], words.count("--then")), (["--then", "my 'line'"], 1))
         self.assertEqual(f.with_name("settings.json.claude-monitor.bak").read_text(), original)
+
+    def test_install_reuses_sandbox_setup(self):
+        self.assertIn("--key is missing", self.cli("install", "--url", "h").stderr)
+        url = self.serve()
+        cm.write_private(self.dir / "setup.json", json.dumps({"url": url, "key": "k", "host": "pc"}))
+        self.assertEqual(self.cli("install", "--account", "me").stdout.strip(), "ready")
+        config = json.loads((self.dir / "config.json").read_text())
+        self.assertEqual([config[k] for k in ("url", "key", "host", "account")],
+                         [url, "k", "pc", "me"])
 
     def test_status_command_runs_the_original(self):
         self.configure(url=self.serve())

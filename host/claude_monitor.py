@@ -167,9 +167,9 @@ def reduce_status(data):
             "limits": limits}
 
 
-def load_config():
+def load_config(name="config.json"):
     try:
-        d = json.loads((HOME_DIR / "config.json").read_text())
+        d = json.loads((HOME_DIR / name).read_text())
         return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -337,13 +337,25 @@ def run(port_arg, listen_port):
 
 def install(options):
     """Add our hooks and status line to the user settings, keeping the rest."""
-    config = {**load_config(), **{k: options[k] for k in CONFIG_KEYS if options.get(k) is not None}}
+    # setup.json holds what was entered for setup_sandboxes.py on this computer.
+    config = {**load_config("setup.json"), **load_config(),
+              **{k: options[k] for k in CONFIG_KEYS if options.get(k) is not None}}
+    if config.get("url") and "://" not in config["url"]:
+        config["url"] = "http://" + config["url"]
+    if config.get("url") and not config.get("key"):
+        sys.exit("--key is missing: it is on the display's Wi-Fi screen")
     write_private(HOME_DIR / "config.json", json.dumps(config, indent=2) + "\n")
-    script = shlex.quote(str(Path(__file__).resolve()))
+    # Run a copy, so that moving or deleting the repository breaks nothing.
+    source, target = Path(__file__).resolve(), HOME_DIR.resolve() / "claude_monitor.py"
+    if source != target:
+        shutil.copyfile(source, target)
+    script = shlex.quote(str(target))
     settings = Path.home() / ".claude" / "settings.json"
     data = json.loads(settings.read_text()) if settings.exists() else {}
     hooks = data.setdefault("hooks", {})
-    entry = {"hooks": [{"type": "command", "command": f"python3 {script} hook", "timeout": 5}]}
+    entry = {"hooks": [{"type": "command", "timeout": 5,
+                        # Exit code 2 would block the tool, and python uses it too.
+                        "command": f"python3 {script} hook || true"}]}
     for event in EVENTS:
         kept = [g for g in hooks.get(event, [])
                 if not any("claude_monitor.py" in h.get("command", "")
@@ -374,12 +386,7 @@ def install(options):
 
 
 def set_city(city):
-    config = load_config()
-    if not config.get("url"):  # set up through setup_sandboxes.py only
-        try:
-            config = json.loads((HOME_DIR / "setup.json").read_text())
-        except (OSError, ValueError):
-            pass
+    config = {**load_config("setup.json"), **load_config()}
     try:
         post({"city": city}, config, timeout=6)
     except OSError as e:

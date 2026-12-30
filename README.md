@@ -46,7 +46,7 @@ esptool --port /dev/ttyUSB0 --baud 460800 write-flash 0 backup/original-4MB.bin
 
 The address and key are on the display's Wi-Fi screen.
 
-On a computer:
+For Claude Code running directly on a computer:
 
 ```bash
 python3 host/claude_monitor.py install --url http://DISPLAY --key KEY --account work --host laptop
@@ -58,6 +58,9 @@ In all running Docker sandboxes, from the host:
 sbx policy allow network DISPLAY:80
 python3 host/setup_sandboxes.py --url http://DISPLAY --account work
 ```
+
+Both can be used on the same computer. After the sandbox setup, `install` reuses its
+address and key: `python3 host/claude_monitor.py install --account work`
 
 Restart Claude Code afterwards. Existing hooks and status lines are kept, and the
 original settings are saved as `~/.claude/settings.json.claude-monitor.bak`.
