@@ -1,0 +1,13 @@
+# Factory firmware dump: can contain Wi-Fi passwords. Never commit it.
+/backup/
+*.bin
+
+# Build output and device logs
+/build/
+.pio/
+
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+.DS_Store
