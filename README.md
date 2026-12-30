@@ -62,8 +62,16 @@ python3 host/setup_sandboxes.py --url http://DISPLAY --account work
 Both can be used on the same computer. After the sandbox setup, `install` reuses its
 address and key: `python3 host/claude_monitor.py install --account work`
 
+Several accounts on one computer: run `install` once per config folder. If you switch by
+token instead, set `CLAUDE_MONITOR_ACCOUNT` next to it.
+
+```bash
+python3 host/claude_monitor.py install --account work
+python3 host/claude_monitor.py install --account personal --config-dir ~/.claude-personal
+```
+
 Restart Claude Code afterwards. Existing hooks and status lines are kept, and the
-original settings are saved as `~/.claude/settings.json.claude-monitor.bak`.
+original settings are saved next to them as `settings.json.claude-monitor.bak`.
 
 Weather: `python3 host/claude_monitor.py weather CITY`
 

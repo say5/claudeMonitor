@@ -45,7 +45,7 @@ EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
           "SessionEnd")
 NEEDS_NOTIFICATIONS = ("permission_prompt", "elicitation_dialog",
                        "elicitation_url_dialog", "agent_needs_input")
-CONFIG_KEYS = ("url", "key", "account", "host", "tz", "private")
+CONFIG_KEYS = ("url", "key", "host", "tz", "private")
 TEXT_MAX = 90
 RETRY_SECONDS = 60
 
@@ -194,7 +194,12 @@ def post(update, config, timeout=2):
     urllib.request.urlopen(req, timeout=timeout).close()
 
 
-def send(update):
+def flag(words, name):
+    """The value after `name` in a command line, or None."""
+    return words[words.index(name) + 1] if name in words[:-1] else None
+
+
+def send(update, account=None):
     if update is None:
         return
     # When the display is off, do not make every tool call wait for it.
@@ -207,6 +212,10 @@ def send(update):
     config = load_config()
     if config.get("private") and "text" in update:
         update = {**update, "text": ""}
+    # The variable is for switching accounts without separate config folders.
+    account = os.environ.get("CLAUDE_MONITOR_ACCOUNT") or account
+    if account:
+        config["account"] = ascii_text(account, 12)
     for name in ("account", "host", "tz"):
         if config.get(name):
             update[name] = config[name]
@@ -218,7 +227,7 @@ def send(update):
     down.unlink(missing_ok=True)
 
 
-def status_line(raw, then):
+def status_line(raw, then, account=None):
     """Forward usage data, then run the status line command we replaced."""
     try:
         update = reduce_status(json.loads(raw))
@@ -228,7 +237,7 @@ def status_line(raw, then):
             body = json.dumps(update)
             fresh = cache.exists() and time.time() - cache.stat().st_mtime < 30
             if not (fresh and cache.read_text() == body):
-                send(update)
+                send(update, account)
                 cache.write_text(body)
     except Exception:
         pass  # stderr and errors would disturb the status line
@@ -350,23 +359,28 @@ def install(options):
     if source != target:
         shutil.copyfile(source, target)
     script = shlex.quote(str(target))
-    settings = Path.home() / ".claude" / "settings.json"
+    folder = options.get("config_dir") or os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+    settings = Path(folder).expanduser() / "settings.json"
     data = json.loads(settings.read_text()) if settings.exists() else {}
     hooks = data.setdefault("hooks", {})
+    line = data.get("statusLine") or {"type": "command"}
+    then = line.get("command", "")
+    account = options.get("account")
+    if "claude_monitor.py" in then:  # reinstall: recover the account and wrapped command
+        words = shlex.split(then)
+        account = account if account is not None else flag(words, "--account")
+        then = flag(words, "--then") or ""
+    # Kept in the command, as each config folder can have its own account.
+    account = f" --account {shlex.quote(account)}" if account else ""
     entry = {"hooks": [{"type": "command", "timeout": 5,
                         # Exit code 2 would block the tool, and python uses it too.
-                        "command": f"python3 {script} hook || true"}]}
+                        "command": f"python3 {script} hook{account} || true"}]}
     for event in EVENTS:
         kept = [g for g in hooks.get(event, [])
                 if not any("claude_monitor.py" in h.get("command", "")
                            for h in g.get("hooks", []))]
         hooks[event] = kept + [entry]
-    line = data.get("statusLine") or {"type": "command"}
-    then = line.get("command", "")
-    if "claude_monitor.py" in then:  # reinstall: recover the wrapped command
-        words = shlex.split(then)
-        then = words[words.index("--then") + 1] if "--then" in words else ""
-    cmd = f"python3 {script} status"
+    cmd = f"python3 {script} status{account}"
     if then:
         cmd += f" --then {shlex.quote(then)}"
     data["statusLine"] = {**line, "command": cmd}
@@ -407,7 +421,7 @@ def main():
     # Hooks must never fail: Claude Code treats exit code 2 as "block this tool".
     if sys.argv[1:2] == ["hook"]:
         try:
-            send(reduce_event(json.load(sys.stdin)))
+            send(reduce_event(json.load(sys.stdin)), flag(sys.argv, "--account"))
         except Exception as e:
             print(f"claude_monitor: {e}", file=sys.stderr)
         return
@@ -415,8 +429,12 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("install", help="add the hooks to Claude Code on this computer")
     add_options(i)
+    i.add_argument("--config-dir", help="Claude config folder, default: "
+                   "$CLAUDE_CONFIG_DIR or ~/.claude")
     i.add_argument("--json", action="store_true", help="read the options as JSON from stdin")
-    sub.add_parser("status").add_argument("--then")
+    s = sub.add_parser("status")
+    s.add_argument("--account")
+    s.add_argument("--then")
     w = sub.add_parser("weather", help="choose the city for the weather screen")
     w.add_argument("city", nargs="+")
     r = sub.add_parser("run", help="USB mode: pass updates on to the display")
@@ -424,7 +442,7 @@ def main():
     r.add_argument("--listen", type=int, default=LOCAL_PORT, metavar="PORT")
     a, _ = p.parse_known_args()
     if a.cmd == "status":
-        sys.exit(status_line(sys.stdin.read(), a.then))
+        sys.exit(status_line(sys.stdin.read(), a.then, a.account))
     elif a.cmd == "install":
         options = json.load(sys.stdin) if a.json else {**vars(a), "tz": local_tz() or None}
         print(install(options))

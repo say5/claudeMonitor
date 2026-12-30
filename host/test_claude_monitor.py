@@ -30,7 +30,8 @@ class MonitorTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
         self.dir = self.home / ".claude-monitor"
-        self.env = {k: v for k, v in os.environ.items() if k != "CLAUDE_MONITOR_DIR"}
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("CLAUDE_MONITOR", "CLAUDE_CONFIG"))}
         self.env.update(HOME=tmp.name, TMPDIR=tmp.name)
         self.updates = queue.Queue()
 
@@ -183,7 +184,7 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "ready")
         self.assertEqual(self.updates.get_nowait()["ping"], 1)
         config = json.loads((self.dir / "config.json").read_text())
-        self.assertEqual((config["account"], config["host"], config["key"]), ("work", "pc", "k"))
+        self.assertEqual((config["host"], config["key"]), ("pc", "k"))
         self.assertEqual((self.dir / "config.json").stat().st_mode & 0o777, 0o600)
         d = json.loads(f.read_text())
         self.assertEqual((d["theme"], d["hooks"]["Stop"][0]), ("dark", mine))
@@ -196,6 +197,7 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(subprocess.run(hook, shell=True, input="x", text=True, env=self.env,
                                         stderr=subprocess.DEVNULL).returncode, 0)
         words = shlex.split(d["statusLine"]["command"])
+        self.assertEqual(cm.flag(words, "--account"), "work")  # kept by the second install
         self.assertEqual((words[-2:], words.count("--then")), (["--then", "my 'line'"], 1))
         self.assertEqual(f.with_name("settings.json.claude-monitor.bak").read_text(), original)
 
@@ -205,8 +207,32 @@ class MonitorTest(unittest.TestCase):
         cm.write_private(self.dir / "setup.json", json.dumps({"url": url, "key": "k", "host": "pc"}))
         self.assertEqual(self.cli("install", "--account", "me").stdout.strip(), "ready")
         config = json.loads((self.dir / "config.json").read_text())
-        self.assertEqual([config[k] for k in ("url", "key", "host", "account")],
-                         [url, "k", "pc", "me"])
+        self.assertEqual([config[k] for k in ("url", "key", "host")], [url, "k", "pc"])
+
+    def test_several_accounts(self):
+        url = self.serve()
+        self.cli("install", "--url", url, "--key", "k", "--account", "work")
+        self.env["CLAUDE_CONFIG_DIR"] = str(self.home / "claude two")
+        self.cli("install", "--account", "personal")
+        self.cli("install", "--account", "third", "--config-dir", str(self.home / "three"))
+        data = json.dumps({"hook_event_name": "Stop", "session_id": "q",
+                           "rate_limits": {"five_hour": {"used_percentage": 5}}})
+        while not self.updates.empty():
+            self.updates.get()
+
+        def accounts(folder):
+            d = json.loads((self.home / folder / "settings.json").read_text())
+            commands = [d["hooks"]["Stop"][0]["hooks"][0]["command"], d["statusLine"]["command"]]
+            for c in commands:
+                subprocess.run(c, shell=True, input=data, text=True, env=self.env, check=True)
+                for f in self.home.glob("claude-monitor-*"):
+                    f.unlink()  # forget what the status line sent last
+            return [self.updates.get_nowait()["account"] for _ in commands]
+        self.assertEqual(accounts(".claude"), ["work"] * 2)
+        self.assertEqual(accounts("claude two"), ["personal"] * 2)
+        self.assertEqual(accounts("three"), ["third"] * 2)
+        self.env["CLAUDE_MONITOR_ACCOUNT"] = "token"
+        self.assertEqual(accounts(".claude"), ["token"] * 2)
 
     def test_status_command_runs_the_original(self):
         self.configure(url=self.serve())
