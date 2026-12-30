@@ -2,17 +2,22 @@
 #pragma once
 #include <Arduino.h>
 #include <WebServer.h>
+#include <Update.h>
 #include <WiFi.h>
 #include <WiFiManager.h>
+#include <functional>
 #include <mbedtls/md.h>
+#include <mbedtls/sha256.h>
 #include "hub.h"
-#include "weather.h"
 
 constexpr int MAX_BODY = 2048, MAX_CLOCK_SKEW_S = 300;
 
 class Network {
  public:
-  Network(Hub &h, Weather &w) : hub(h), weather(w) {}
+  explicit Network(Hub &h) : hub(h) {}
+
+  std::function<bool(JsonObjectConst)> onMessage;  // returns false when malformed
+  std::function<void(int)> onProgress;             // firmware update, in percent
 
   // Waits up to 10 seconds for a saved network, otherwise opens the setup network.
   void begin() {
@@ -34,9 +39,10 @@ class Network {
     server.on("/hello", HTTP_GET, [this] {
       server.send(200, "application/json", "{\"device\":\"claude-monitor\",\"api\":1}\n");
     });
-    static const char *headers[] = {"X-Signature"};
-    server.collectHeaders(headers, 1);
+    static const char *headers[] = {"X-Signature", "X-Time", "X-SHA256"};
+    server.collectHeaders(headers, 3);
     server.on("/update", HTTP_POST, [this] { handleUpdate(); });
+    server.on("/firmware", HTTP_POST, [this] { finishFirmware(); }, [this] { receiveFirmware(); });
     server.onNotFound([this] { server.send(404, "text/plain", "not found\n"); });
   }
 
@@ -79,7 +85,6 @@ class Network {
 
  private:
   Hub &hub;
-  Weather &weather;
 
   // The shared key signs updates. It is made once and shown on the Wi-Fi screen.
   void loadKey() {
@@ -93,16 +98,76 @@ class Network {
     }
   }
 
+  static String hex(const uint8_t *data) {
+    char out[65];
+    for (int i = 0; i < 32; i++) snprintf(out + 2 * i, 3, "%02x", data[i]);
+    return out;
+  }
+
   bool signatureOk(const String &body, const String &signature) {
     uint8_t mac[32];
     mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const uint8_t *)key,
                     strlen(key), (const uint8_t *)body.c_str(), body.length(), mac);
-    char hex[65];
-    for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", mac[i]);
+    String expected = hex(mac);
     if (signature.length() != 64) return false;
     uint8_t diff = 0;
-    for (int i = 0; i < 64; i++) diff |= hex[i] ^ signature[i];
+    for (int i = 0; i < 64; i++) diff |= expected[i] ^ signature[i];
     return diff == 0;
+  }
+
+  static bool timeOk(uint32_t ts) {
+    return llabs((long long)ts - time(nullptr)) <= MAX_CLOCK_SKEW_S;
+  }
+
+  // The signature covers the file's checksum, so it is checked before anything
+  // is written, and the checksum before the new version is activated.
+  void receiveFirmware() {
+    HTTPRaw &raw = server.raw();
+    if (raw.status == RAW_START) {
+      String ts = server.header("X-Time"), sum = server.header("X-SHA256");
+      firmwareError = "";
+      if (!signatureOk("firmware:" + ts + ":" + sum, server.header("X-Signature")))
+        firmwareError = "wrong key";
+      else if (!clockValid() || !timeOk(strtoul(ts.c_str(), nullptr, 10)))
+        firmwareError = "clock differs too much";
+      else if (!Update.begin(server.clientContentLength()))
+        firmwareError = Update.errorString();
+      if (firmwareError.length()) return;
+      mbedtls_sha256_init(&sha);
+      mbedtls_sha256_starts_ret(&sha, 0);
+      shownPercent = -1;
+    } else if (firmwareError.length()) {
+      return;
+    } else if (raw.status == RAW_WRITE) {
+      mbedtls_sha256_update_ret(&sha, raw.buf, raw.currentSize);
+      if (Update.write(raw.buf, raw.currentSize) != raw.currentSize) {
+        firmwareError = Update.errorString();
+        Update.abort();
+        return;
+      }
+      int percent = Update.progress() * 100 / Update.size();
+      if (percent != shownPercent && onProgress) onProgress(shownPercent = percent);
+    } else if (raw.status == RAW_END) {
+      uint8_t sum[32];
+      mbedtls_sha256_finish_ret(&sha, sum);
+      if (hex(sum) != server.header("X-SHA256")) {
+        firmwareError = "damaged in transfer";
+        Update.abort();
+      } else if (!Update.end()) {
+        firmwareError = Update.errorString();
+      }
+    } else {
+      firmwareError = "connection lost";
+      Update.abort();
+    }
+  }
+
+  void finishFirmware() {
+    if (firmwareError.length()) return server.send(400, "text/plain", firmwareError + "\n");
+    server.send(200, "text/plain", "updated, restarting\n");
+    hub.save();
+    delay(500);
+    ESP.restart();
   }
 
   void handleUpdate() {
@@ -113,13 +178,9 @@ class Network {
     JsonDocument doc;
     if (deserializeJson(doc, body)) return server.send(400, "text/plain", "bad JSON\n");
     // Stops recorded updates from being replayed later.
-    if (clockValid() && llabs((long long)(doc["ts"] | 0u) - time(nullptr)) > MAX_CLOCK_SKEW_S)
+    if (clockValid() && !timeOk(doc["ts"] | 0u))
       return server.send(403, "text/plain", "clock differs too much\n");
-    if (doc["city"].is<const char *>()) {
-      weather.setCity(doc["city"]);
-      return server.send(204);
-    }
-    if (!hub.apply(doc.as<JsonObjectConst>()))
+    if (!onMessage(doc.as<JsonObjectConst>()))
       return server.send(400, "text/plain", "bad update\n");
     server.send(204);
   }
@@ -127,5 +188,8 @@ class Network {
   WiFiManager wm;
   WebServer server{80};
   bool serving = false;
+  mbedtls_sha256_context sha;
+  String firmwareError = "nothing received";
+  int shownPercent = -1;
   uint32_t retriedAt = 0;
 };

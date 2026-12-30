@@ -8,6 +8,10 @@ cd "$(dirname "$0")/.."
 PORT=${1:-/dev/ttyUSB0}
 IMAGE=${2:-build/monitor-app.bin}
 OFFSET=${3:-0x10000}
+if [ "$OFFSET" = 0x10000 ]; then
+    # After a Wi-Fi update the second slot is active: go back to the first.
+    esptool --chip esp32 --port "$PORT" --baud 460800 erase-region 0xe000 0x2000
+fi
 esptool --chip esp32 --port "$PORT" --baud 460800 write-flash "$OFFSET" "$IMAGE" 2>&1 | tee build/flash.log
 python3 - "$PORT" <<'PY' | tee build/device.log
 import sys, time

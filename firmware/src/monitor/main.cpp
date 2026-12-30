@@ -8,6 +8,7 @@
 #include <TFT_eSPI.h>
 #include <qrcode.h>
 #include "hub.h"
+#include "settings.h"
 #ifndef NO_WIFI  // the emulator has no Wi-Fi
 #include "network.h"
 #endif
@@ -18,19 +19,24 @@
 // before pinMode, which Arduino core 3.x ignores, so the pin ends up low.
 constexpr int PIN_LCD_EN = 21;
 constexpr int PIN_BL = 19;
-constexpr uint32_t TAP_MIN_MS = 40, HOLD_MS = 800, LONG_HOLD_MS = 6000, OFFLINE_MS = 6000;
+constexpr int BL_CHANNEL = 0;
+constexpr uint32_t TAP_MIN_MS = 40, HOLD_MS = 800, LONG_HOLD_MS = 6000,
+                   ROTATE_AFTER_MS = 60000, WAKE_MS = 20000, OFFLINE_MS = 6000;
 constexpr int ROWS = 5;
+constexpr int SMALL = 1;  // draws with the free font chosen in setup()
 constexpr int FIXED_VIEWS = 6, NETWORK_VIEW = 5;
 
 TFT_eSPI tft;
 TFT_eSprite spr(&tft);
 Hub hub;
 Weather weather;
+Settings settings;
 TouchButton button;
 #ifndef NO_WIFI
-Network network(hub, weather);
+Network network(hub);
 #endif
-int view = 0;
+int view = 0, brightness = -1;
+uint32_t touchedAt = 0;
 uint32_t usbAt = 0;
 bool usbSeen = false;
 char line[2048];
@@ -58,6 +64,48 @@ void formatAge(uint32_t s, char *out, size_t n) {
   else snprintf(out, n, "%uh%02um", (unsigned)(s / 3600), (unsigned)(s / 60 % 60));
 }
 
+// Handles one message from a computer. Returns false when it is malformed.
+bool handleMessage(JsonObjectConst m) {
+  if (m["city"].is<const char *>()) {
+    weather.setCity(m["city"]);
+    return true;
+  }
+  if (m["settings"].is<JsonObjectConst>()) return settings.apply(m["settings"]);
+  if (m["forget"].is<const char *>()) return hub.forgetAccount(m["forget"]);
+  return hub.apply(m);
+}
+
+// The next screen that has something to show, for automatic rotation.
+int nextRotation(int from) {
+  for (int i = 1; i <= NETWORK_VIEW; i++) {
+    int v = from >= NETWORK_VIEW ? i - 1 : (from + i) % NETWORK_VIEW;
+    if (v == 0 && !hub.count) continue;
+    if (v == 1 && !hub.accountCount()) continue;
+    if (v == 4 && !weather.forecast.valid) continue;
+    return v;
+  }
+  return from;
+}
+
+// The backlight is on while its pin is low, so the PWM duty is inverted.
+void setBrightness(int percent) {
+  if (percent == brightness) return;
+  brightness = percent;
+  ledcWrite(BL_CHANNEL, 255 - 255 * percent / 100);
+}
+
+void updateBrightness(bool alert) {
+  bool night = false;
+  if (clockValid()) {
+    time_t t = time(nullptr);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    night = settings.isNight(tmv.tm_hour);
+  }
+  bool awake = alert || (touchedAt && millis() - touchedAt < WAKE_MS);
+  setBrightness(night && !awake ? settings.nightLevel : 100);
+}
+
 void parseLine() {
   JsonDocument doc;
   if (deserializeJson(doc, line) || !doc.is<JsonObject>()) return;
@@ -71,8 +119,7 @@ void parseLine() {
     }
     doc["ping"] = 1;  // only the time zone is left to apply
   }
-  if (doc["city"].is<const char *>()) weather.setCity(doc["city"]);
-  else hub.apply(doc.as<JsonObjectConst>());
+  handleMessage(doc.as<JsonObjectConst>());
 }
 
 #ifdef DEBUG_SHOTS  // used by the emulator test, not in the device build
@@ -111,6 +158,8 @@ void printState() {
       v.add(Hub::percent(a.fiveHour));
       v.add(Hub::percent(a.weekly));
     }
+  d["brightness"] = brightness;
+  d["next"] = nextRotation(view);
   d["today"].add(hub.today.sessions);
   d["today"].add(hub.today.work);
   d["today"].add(hub.today.asks);
@@ -175,19 +224,20 @@ int pollTouch() {
 
 // Draws with the largest font that fits the width.
 void fitString(const char *s, int x, int y, int width) {
-  spr.drawString(s, x, y, spr.textWidth(s, 4) <= width ? 4 : 2);
+  int font = spr.textWidth(s, 4) <= width ? 4 : spr.textWidth(s, SMALL) <= width ? SMALL : 2;
+  spr.drawString(s, x, y, font);
 }
 
 // Word-wraps text in font 2, centred on x = 120; long words are split.
 void drawWrapped(const char *s, int y, int width, int maxLines) {
   spr.setTextDatum(TC_DATUM);
-  for (int n = 0; n < maxLines && *s; n++, y += 18) {
+  for (int n = 0; n < maxLines && *s; n++, y += 20) {
     char buf[48];
     int len = 0, cut = 0;
     while (s[len] && len < (int)sizeof buf - 1) {
       buf[len] = s[len];
       buf[len + 1] = 0;
-      if (spr.textWidth(buf, 2) > width) break;
+      if (spr.textWidth(buf, SMALL) > width) break;
       len++;
       if (!s[len] || s[len] == ' ') cut = len;
     }
@@ -197,7 +247,7 @@ void drawWrapped(const char *s, int y, int width, int maxLines) {
     s += cut;
     while (*s == ' ') s++;
     if (n == maxLines - 1 && *s) strcpy(buf + max(0, min(cut, 44) - 3), "...");
-    spr.drawString(buf, 120, y, 2);
+    spr.drawString(buf, 120, y, SMALL);
   }
 }
 
@@ -205,10 +255,10 @@ uint16_t levelColor(int percent) {
   return percent >= 90 ? TFT_RED : percent >= 70 ? TFT_ORANGE : TFT_GREEN;
 }
 
-void drawBar(int x, int y, int w, int h, int percent) {
+void drawBar(int x, int y, int w, int h, int percent, int color = -1) {
   spr.drawRect(x, y, w, h, TFT_DARKGREY);
   spr.fillRect(x + 2, y + 2, (w - 4) * constrain(percent, 0, 100) / 100, h - 4,
-               levelColor(percent));
+               color < 0 ? levelColor(percent) : color);
 }
 
 void title(const char *s) {
@@ -244,9 +294,9 @@ void drawAlert(const Session &s) {
   char name[40];
   sessionName(s, name, sizeof name);
   fitString(name, 120, 65, 224);
-  drawWrapped(s.text, 95, 216, 5);
+  drawWrapped(s.text, 92, 226, 5);
   spr.setTextDatum(MC_DATUM);
-  spr.drawString("hold to dismiss", 120, 222, 2);
+  spr.drawString("hold to dismiss", 120, 222, SMALL);
 }
 
 void drawList() {
@@ -265,27 +315,29 @@ void drawList() {
   }
   for (int i = 0; i < min(hub.count, ROWS); i++) {
     const Session &s = *hub.sorted[i];
-    int y = 40 + i * 38;
-    spr.fillCircle(14, y + 17, 6, stateColor(s.state));
+    int y = 39 + i * 40;
+    spr.fillCircle(14, y + 18, 6, stateColor(s.state));
     spr.setTextColor(TFT_WHITE, TFT_BLACK);
     spr.setTextDatum(TL_DATUM);
     char name[40];
     sessionName(s, name, sizeof name);
-    spr.drawString(name, 30, y + 1, 2);
+    while (spr.textWidth(name, SMALL) > 206) name[strlen(name) - 1] = 0;
+    spr.drawString(name, 30, y + 2, SMALL);
     spr.setTextColor(stateColor(s.state), TFT_BLACK);
-    char what[28];
-    strlcpy(what, s.text[0] ? s.text : stateText(s.state), sizeof what);
-    while (spr.textWidth(what, 2) > 150) what[strlen(what) - 1] = 0;
-    spr.drawString(what, 30, y + 17, 2);
     formatAge(age(s), b, sizeof b);
+    int room = 194 - spr.textWidth(b, SMALL);
+    char what[32];
+    strlcpy(what, s.text[0] ? s.text : stateText(s.state), sizeof what);
+    while (spr.textWidth(what, SMALL) > room) what[strlen(what) - 1] = 0;
+    spr.drawString(what, 30, y + 20, SMALL);
     spr.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
     spr.setTextDatum(TR_DATUM);
-    spr.drawString(b, 232, y + 17, 2);
+    spr.drawString(b, 234, y + 20, SMALL);
   }
   if (hub.count > ROWS) {
     snprintf(b, sizeof b, "+%d", hub.count - ROWS);
-    spr.setTextDatum(BR_DATUM);
-    spr.drawString(b, 232, 239, 2);
+    spr.setTextDatum(TL_DATUM);
+    spr.drawString(b, 104, 12, SMALL);
   }
 }
 
@@ -310,7 +362,7 @@ void drawLimit(const char *name, const Limit &l, int y, const char *fmt) {
     strftime(when, sizeof when, fmt, &tmv);
     snprintf(b, sizeof b, "resets %s", when);
     spr.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-    spr.drawString(b, 230, y + 50, 2);
+    spr.drawString(b, 230, y + 50, SMALL);
   }
 }
 
@@ -320,23 +372,23 @@ void drawLimitRow(const char *label, const Limit &l, int y, const char *fmt) {
   int percent = Hub::percent(l);
   spr.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
   spr.setTextDatum(TL_DATUM);
-  spr.drawString(label, 8, y, 2);
-  drawBar(30, y + 2, 92, 12, percent);
+  spr.drawString(label, 8, y, SMALL);
+  drawBar(32, y + 1, 68, 12, percent);
   spr.setTextDatum(TR_DATUM);
   if (percent < 0) {
-    spr.drawString("--", 160, y, 2);
+    spr.drawString("--", 150, y, SMALL);
     return;
   }
   snprintf(b, sizeof b, "%d%%", percent);
   spr.setTextColor(TFT_WHITE, TFT_BLACK);
-  spr.drawString(b, 160, y, 2);
+  spr.drawString(b, 150, y, SMALL);
   if (!l.resets) return;
   time_t t = l.resets;
   struct tm tmv;
   localtime_r(&t, &tmv);
   strftime(b, sizeof b, fmt, &tmv);
   spr.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  spr.drawString(b, 236, y, 2);
+  spr.drawString(b, 238, y, SMALL);
 }
 
 void drawUsage() {
@@ -349,7 +401,7 @@ void drawUsage() {
       if (x.used) a = &x;
     if (a) {
       spr.setTextDatum(TR_DATUM);
-      spr.drawString(a->name, 232, 12, 2);
+      spr.drawString(a->name, 232, 12, SMALL);
     }
     drawLimit("5 hours", a ? a->fiveHour : none, 50, "%H:%M");
     drawLimit("Week", a ? a->weekly : none, 145, "%a %H:%M");
@@ -360,9 +412,9 @@ void drawUsage() {
     if (!a.used) continue;
     spr.setTextColor(TFT_CYAN, TFT_BLACK);
     spr.setTextDatum(TL_DATUM);
-    spr.drawString(*a.name ? a.name : "default", 8, y, 2);
-    drawLimitRow("5h", a.fiveHour, y + 16, "%H:%M");
-    drawLimitRow("wk", a.weekly, y + 32, "%a %H:%M");
+    spr.drawString(*a.name ? a.name : "default", 8, y, SMALL);
+    drawLimitRow("5h", a.fiveHour, y + 17, "%H:%M");
+    drawLimitRow("wk", a.weekly, y + 33, "%a %H:%M");
     y += 50;
   }
 }
@@ -406,16 +458,16 @@ void drawSession(const Session &s) {
   spr.setTextColor(TFT_BLACK, stateColor(s.state));
   spr.drawString(b, 120, 63, 4);
   spr.setTextColor(TFT_WHITE, TFT_BLACK);
-  drawWrapped(s.text, 90, 220, 3);
+  drawWrapped(s.text, 87, 228, 3);
   spr.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
   if (s.context >= 0) {
     snprintf(b, sizeof b, "Context %d%%", s.context);
     spr.setTextDatum(TL_DATUM);
-    spr.drawString(b, 10, 156, 2);
+    spr.drawString(b, 10, 153, SMALL);
     drawBar(10, 175, 220, 14, s.context);
   }
   spr.setTextDatum(TL_DATUM);
-  spr.drawString(s.model, 10, 212, 2);
+  spr.drawString(s.model, 10, 212, SMALL);
   if (s.cents >= 0) {
     snprintf(b, sizeof b, "$%d.%02d", s.cents / 100, s.cents % 100);
     spr.setTextDatum(TR_DATUM);
@@ -478,8 +530,9 @@ void drawWeather() {
   if (!f.valid) {
     spr.setTextDatum(MC_DATUM);
     if (!*weather.city) {
-      spr.drawString("No city set. On a computer:", 120, 100, 2);
-      spr.drawString("claude_monitor.py weather CITY", 120, 125, 2);
+      spr.drawString("No city set. On a computer:", 120, 95, SMALL);
+      spr.drawString("claude_monitor.py", 120, 125, SMALL);
+      spr.drawString("weather CITY", 120, 147, SMALL);
     } else {
       spr.drawString(*weather.error ? weather.error : "Loading...", 120, 120, 4);
     }
@@ -491,21 +544,21 @@ void drawWeather() {
   spr.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
   spr.setTextDatum(TC_DATUM);
   snprintf(b, sizeof b, "%s, wind %d km/h", weatherText(f.code), f.wind);
-  spr.drawString(b, 120, 114, 2);
+  spr.drawString(b, 120, 113, spr.textWidth(b, SMALL) <= 236 ? SMALL : 2);
   spr.drawFastHLine(0, 136, 240, TFT_DARKGREY);
   for (int i = 0; i < 4; i++) {
     const Day &d = f.days[i];
     int x = 30 + i * 60;
     spr.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
     spr.setTextDatum(TC_DATUM);
-    spr.drawString(i ? d.name : "Today", x, 141, 2);
+    spr.drawString(i ? d.name : "Today", x, 141, SMALL);
     drawWeatherIcon(d.code, x, 172, 16);
     spr.setTextColor(TFT_WHITE, TFT_BLACK);
-    snprintf(b, sizeof b, "%d / %d", d.high, d.low);
-    spr.drawString(b, x, 192, 2);
+    snprintf(b, sizeof b, "%d/%d", d.high, d.low);
+    spr.drawString(b, x, 192, SMALL);
     snprintf(b, sizeof b, "%d%%", d.rain);
     spr.setTextColor(TFT_SKYBLUE, TFT_BLACK);
-    spr.drawString(b, x, 212, 2);
+    spr.drawString(b, x, 212, SMALL);
   }
 }
 
@@ -526,10 +579,10 @@ void drawSetup(const char *name, const char *password) {
                      TFT_BLACK);
   spr.setTextColor(TFT_WHITE, TFT_BLACK);
   spr.setTextDatum(TC_DATUM);
-  spr.drawString("Scan to set up Wi-Fi", 120, 2, 2);
-  spr.drawString(name, 120, 206, 2);
+  spr.drawString("Scan to set up Wi-Fi", 120, 2, SMALL);
+  spr.drawString(name, 120, 206, SMALL);
   snprintf(text, sizeof text, "password %s", password);
-  spr.drawString(text, 120, 222, 2);
+  spr.drawString(text, 120, 222, SMALL);
 }
 
 void drawNetwork() {
@@ -546,7 +599,7 @@ void drawNetwork() {
     spr.setTextColor(TFT_CYAN, TFT_BLACK);
     spr.drawString(network.address(), 120, 90, 4);
     spr.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-    spr.drawString("key", 120, 124, 2);
+    spr.drawString("key", 120, 124, SMALL);
     spr.setTextColor(TFT_WHITE, TFT_BLACK);
     fitString(network.key, 120, 142, 236);
     spr.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
@@ -554,8 +607,8 @@ void drawNetwork() {
     spr.drawString("Reconnecting...", 120, 80, 4);
     spr.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
   }
-  spr.drawString(network.mac(), 120, 182, 2);
-  spr.drawString("hold 6s to change Wi-Fi", 120, 215, 2);
+  spr.drawString(network.mac(), 120, 182, SMALL);
+  spr.drawString("hold 6s to change Wi-Fi", 120, 215, SMALL);
 #endif
 }
 
@@ -577,7 +630,7 @@ void draw() {
     // Touch check, readable without a serial connection.
     char b[32];
     snprintf(b, sizeof b, "touch %d / %d", button.value, button.base);
-    spr.drawString(b, 120, 205, 2);
+    spr.drawString(b, 120, 205, SMALL);
     if (button.base - button.value > TOUCH_DELTA) spr.fillCircle(120, 60, 14, TFT_YELLOW);
   } else if (alert) {
     drawAlert(*alert);
@@ -606,8 +659,9 @@ void setup() {
   pinMode(PIN_LCD_EN, OUTPUT);
   digitalWrite(PIN_LCD_EN, LOW);
   tft.init();
-  pinMode(PIN_BL, OUTPUT);
-  digitalWrite(PIN_BL, LOW);
+  ledcSetup(BL_CHANNEL, 5000, 8);
+  ledcAttachPin(PIN_BL, BL_CHANNEL);
+  setBrightness(100);
   Serial.println("display initialised");
   tft.fillScreen(TFT_BLUE);
   tft.setTextColor(TFT_WHITE, TFT_BLUE);
@@ -620,12 +674,27 @@ void setup() {
     Serial.println("sprite allocation failed");
     while (true) delay(1000);
   }
+  spr.setFreeFont(&FreeSans9pt7b);
   button.begin();
   hub.begin();
   weather.begin();
+  settings.begin();
 #ifndef NO_WIFI
   tft.fillScreen(TFT_BLUE);
   tft.drawString("Connecting...", 120, 120, 4);
+  network.onMessage = handleMessage;
+  network.onProgress = [](int percent) {
+    char b[16];
+    snprintf(b, sizeof b, "%d%%", percent);
+    setBrightness(100);
+    spr.fillSprite(TFT_BLACK);
+    spr.setTextColor(TFT_WHITE, TFT_BLACK);
+    spr.setTextDatum(MC_DATUM);
+    spr.drawString("Updating", 120, 80, 4);
+    spr.drawString(b, 120, 155, 4);
+    drawBar(20, 110, 200, 20, percent, TFT_CYAN);
+    spr.pushSprite(0, 0);
+  };
   network.begin();
 #endif
   Serial.printf("claude-monitor ready, heap %u\n", (unsigned)ESP.getFreeHeap());
@@ -653,6 +722,14 @@ void loop() {
   if (touch == 3 && (!online() || view == NETWORK_VIEW)) network.forget();
 #endif
   if (touch == 1 && !alert) view = (view + 1) % (hub.count + FIXED_VIEWS);
+  static uint32_t rotatedAt = 0;
+  if (touch) touchedAt = rotatedAt = millis();
+  if (settings.rotate && !alert && (!touchedAt || millis() - touchedAt >= ROTATE_AFTER_MS) &&
+      millis() - rotatedAt >= settings.rotate * 1000u) {
+    rotatedAt = millis();
+    view = nextRotation(view);
+  }
+  updateBrightness(alert && !alert->dismissed);
   if (touch || millis() - drawnAt >= 100) {
     drawnAt = millis();
     draw();

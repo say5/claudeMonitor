@@ -234,6 +234,17 @@ class MonitorTest(unittest.TestCase):
         self.env["CLAUDE_MONITOR_ACCOUNT"] = "token"
         self.assertEqual(accounts(".claude"), ["token"] * 2)
 
+    def test_display_commands(self):
+        self.configure(url=self.serve(), key="k")
+        self.assertEqual(self.cli("settings", "--rotate", "0", "--night", "23-6").returncode, 0)
+        self.assertEqual(self.updates.get_nowait()["settings"], {"rotate": 0, "from": 23, "to": 6})
+        self.assertEqual(self.cli("forget", "old").stdout.strip(), "old removed")
+        self.assertEqual(self.updates.get_nowait()["forget"], "old")
+        self.assertIn("--night takes", self.cli("settings", "--night", "late").stderr)
+        bad = self.home / "full.bin"
+        bad.write_bytes(b"\xff" * 100)
+        self.assertIn("not an app image", self.cli("update", str(bad)).stderr)
+
     def test_status_command_runs_the_original(self):
         self.configure(url=self.serve())
         for data in ('{"session_id":"a"}', "nope"):

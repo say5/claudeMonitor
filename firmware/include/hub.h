@@ -99,6 +99,16 @@ class Hub {
     saveIfChanged("today", &today, sizeof today);
   }
 
+  bool forgetAccount(const char *name) {
+    for (Account &a : accounts)
+      if (a.used && !strcmp(a.name, name)) {
+        a = {};
+        save();
+        return true;
+      }
+    return false;
+  }
+
   int accountCount() const {
     int n = 0;
     for (const Account &a : accounts) n += a.used;

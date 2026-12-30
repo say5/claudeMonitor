@@ -5,6 +5,9 @@
                                        ~/.claude/settings.json (see --help)
   claude_monitor.py run [--port P]     USB mode: pass updates on to the display
   claude_monitor.py weather CITY       choose the city for the weather screen
+  claude_monitor.py settings [options] screen rotation and night brightness
+  claude_monitor.py forget ACCOUNT     remove an account from the usage screen
+  claude_monitor.py update FILE        install new firmware over Wi-Fi
   claude_monitor.py hook               called by Claude Code hooks (JSON on stdin)
   claude_monitor.py status             called as the status line command
 
@@ -183,12 +186,15 @@ def write_private(path, text):
     os.replace(tmp, path)
 
 
+def sign(config, message):
+    return hmac.new(config["key"].encode(), message, hashlib.sha256).hexdigest()
+
+
 def post(update, config, timeout=2):
     body = json.dumps({**update, "ts": int(time.time())}).encode()
     headers = {"Content-Type": "application/json", "X-Claude-Monitor": "1"}
     if config.get("key"):
-        headers["X-Signature"] = hmac.new(config["key"].encode(), body,
-                                          hashlib.sha256).hexdigest()
+        headers["X-Signature"] = sign(config, body)
     url = config.get("url") or f"http://127.0.0.1:{LOCAL_PORT}"
     req = urllib.request.Request(url.rstrip("/") + "/update", data=body, headers=headers)
     urllib.request.urlopen(req, timeout=timeout).close()
@@ -393,19 +399,61 @@ def install(options):
     try:
         post({"ping": 1}, config, timeout=6)
         return "ready"
-    except urllib.error.HTTPError as e:
-        return f"installed, but the display answered: {e.code} {e.read(80).decode(errors='replace').strip()}"
     except OSError as e:
-        return f"installed, but the display is not reachable: {e}"
+        return f"installed, but {explain(e)}"
 
 
-def set_city(city):
-    config = {**load_config("setup.json"), **load_config()}
+def explain(e):
+    if isinstance(e, urllib.error.HTTPError):
+        return f"the display answered: {e.code} {e.read(80).decode(errors='replace').strip()}"
+    return f"could not reach the display: {e}"
+
+
+def display_config():
+    return {**load_config("setup.json"), **load_config()}
+
+
+def command(message, done):
     try:
-        post({"city": city}, config, timeout=6)
+        post(message, display_config(), timeout=6)
     except OSError as e:
-        sys.exit(f"could not reach the display: {e}")
-    print(f"weather city set to {city}")
+        sys.exit(explain(e))
+    print(done)
+
+
+def change_settings(a):
+    new = {k: v for k, v in (("rotate", a.rotate), ("level", a.night_level)) if v is not None}
+    if a.night == "off":
+        new.update({"from": 0, "to": 0})
+    elif a.night:
+        m = re.fullmatch(r"(\d{1,2})-(\d{1,2})", a.night)
+        if not m:
+            sys.exit("--night takes hours such as 22-7, or off")
+        new.update({"from": int(m[1]), "to": int(m[2])})
+    if not new:
+        sys.exit("nothing to change, see: claude_monitor.py settings --help")
+    command({"settings": new}, "settings changed")
+
+
+def update_firmware(path):
+    config = display_config()
+    if not (config.get("url") and config.get("key")):
+        sys.exit("run install or setup_sandboxes.py first: updates need the address and key")
+    data = Path(path).read_bytes()
+    # App images start with 0xE9 and carry this marker; full flash images do not.
+    if data[:1] != b"\xe9" or data[32:36] != b"\x32\x54\xcd\xab":
+        sys.exit(f"{path} is not an app image, use monitor-app.bin or firmware.bin")
+    now, digest = str(int(time.time())), hashlib.sha256(data).hexdigest()
+    req = urllib.request.Request(
+        config["url"].rstrip("/") + "/firmware", data=data,
+        headers={"Content-Type": "application/octet-stream", "X-Time": now, "X-SHA256": digest,
+                 "X-Signature": sign(config, f"firmware:{now}:{digest}".encode())})
+    print(f"sending {len(data) // 1024} KB...", flush=True)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            print(r.read().decode().strip())
+    except OSError as e:
+        sys.exit(explain(e))
 
 
 def add_options(p):
@@ -437,6 +485,12 @@ def main():
     s.add_argument("--then")
     w = sub.add_parser("weather", help="choose the city for the weather screen")
     w.add_argument("city", nargs="+")
+    s = sub.add_parser("settings", help="screen rotation and night brightness")
+    s.add_argument("--rotate", type=int, metavar="SECONDS", help="time per screen, 0 = off")
+    s.add_argument("--night", metavar="FROM-TO", help="hours to dim, such as 22-7, or off")
+    s.add_argument("--night-level", type=int, metavar="PERCENT", help="brightness at night")
+    sub.add_parser("forget", help="remove an account from the usage screen").add_argument("account")
+    sub.add_parser("update", help="install new firmware over Wi-Fi").add_argument("file")
     r = sub.add_parser("run", help="USB mode: pass updates on to the display")
     r.add_argument("--port", help="serial port, default: autodetect")
     r.add_argument("--listen", type=int, default=LOCAL_PORT, metavar="PORT")
@@ -447,7 +501,14 @@ def main():
         options = json.load(sys.stdin) if a.json else {**vars(a), "tz": local_tz() or None}
         print(install(options))
     elif a.cmd == "weather":
-        set_city(" ".join(a.city)[:32])
+        city = " ".join(a.city)[:32]
+        command({"city": city}, f"weather city set to {city}")
+    elif a.cmd == "settings":
+        change_settings(a)
+    elif a.cmd == "forget":
+        command({"forget": a.account}, f"{a.account} removed")
+    elif a.cmd == "update":
+        update_firmware(a.file)
     else:
         try:
             run(a.port, a.listen)

@@ -15,7 +15,7 @@ the tracking itself. No computer has to act as a server.
 
 | Path | What |
 |---|---|
-| `firmware/` | PlatformIO project. `hub.h` tracks sessions, `network.h` does Wi-Fi and HTTP, `weather.h` the forecast |
+| `firmware/` | PlatformIO project. `hub.h` tracks sessions, `network.h` does Wi-Fi and HTTP, `weather.h` the forecast, `settings.h` rotation and dimming |
 | `host/claude_monitor.py` | The Claude Code hook, its installer, and an optional USB mode |
 | `host/setup_sandboxes.py` | Installs the hook in Docker sandboxes (`sbx`) |
 
@@ -74,6 +74,19 @@ Restart Claude Code afterwards. Existing hooks and status lines are kept, and th
 original settings are saved next to them as `settings.json.claude-monitor.bak`.
 
 Weather: `python3 host/claude_monitor.py weather CITY`
+
+Screen: `python3 host/claude_monitor.py settings --rotate 15 --night 22-7 --night-level 10`.
+After a minute without a tap it changes screens by itself (`--rotate 0` turns that off).
+It dims at night, except for alerts and for 20 seconds after a touch.
+
+Remove an old account from the usage screen: `python3 host/claude_monitor.py forget NAME`
+
+Update the firmware over Wi-Fi:
+
+```bash
+cd firmware && pio run -e monitor && cd ..
+python3 host/claude_monitor.py update firmware/.pio/build/monitor/firmware.bin
+```
 
 USB instead of Wi-Fi: install without `--url`, then keep
 `python3 host/claude_monitor.py run` running.

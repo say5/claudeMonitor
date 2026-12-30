@@ -29,6 +29,7 @@ class Device:
         self.timer.start()
         self.wait(rb"ready, heap")
         self.send({"now": NOW, "tz": "UTC0"})
+        time.sleep(0.2)
 
     def close(self):
         self.timer.cancel()
@@ -132,6 +133,16 @@ def test_tracking(flash, shots):
         time.sleep(2.5)
         after = d.state()["today"][1]
         assert 16 <= after - work <= 80, f"work time grew by {after - work}"
+        d.send({"forget": "acc0"})
+        eq(len(d.state()["a"]), 3, "forget an account")
+        eq((d.state()["brightness"], d.state()["next"]), (100, 1), "day, next screen")
+        d.send({"settings": {"rotate": 0, "from": 16, "to": 18, "level": 20}})  # it is 17:00
+        d.send({"settings": {"level": 0}})  # invalid, ignored
+        time.sleep(0.3)
+        eq(d.state()["brightness"], 20, "dimmed at night")
+        d.session(500, "x", "n", "Run: ls")
+        time.sleep(0.3)
+        eq(d.state()["brightness"], 100, "an alert lights the screen")
         d.raw("!save")
         saved = d.state()["today"]
     finally:
@@ -140,7 +151,9 @@ def test_tracking(flash, shots):
     try:
         s = d.state()
         eq((s["today"][0], s["today"][2], len(s["a"]), len(s.get("s") or [])),
-           (saved[0], saved[2], 4, 0), "totals and limits survive a restart")
+           (saved[0], saved[2], 3, 0), "totals and limits survive a restart")
+        time.sleep(0.3)
+        eq(d.state()["brightness"], 20, "settings survive a restart")
     finally:
         d.close()
     print("tracking: ok")
